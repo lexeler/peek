@@ -8,22 +8,24 @@ struct IslandGeometry: Equatable {
     /// Gap between the top of the screen and the island (0 when attached to a notch).
     var topInset: CGFloat
 
-    static let expandedBodyWidth: CGFloat = 600
+    /// Size multiplier of the whole open panel. Monitors without a notch are bigger and viewed from
+    /// further away, so everything in it (text included) is drawn proportionally larger there.
+    static let monitorScale: CGFloat = 1.2
+    var panelScale: CGFloat { hasNotch ? 1 : Self.monitorScale }
+
+    var expandedBodyWidth: CGFloat { 600 * panelScale }
     /// Open-state window: the 624 pt panel + 8 pt margins, and the tallest content (8-line translation).
-    static let windowSize = CGSize(width: 640, height: 400)
+    var windowSize: CGSize { CGSize(width: 640 * panelScale, height: 400 * panelScale) }
     static let earWidth: CGFloat = 20
 
     var collapsedFlare: CGFloat { hasNotch ? 6 : 0 }
     var expandedFlare: CGFloat { hasNotch ? 12 : 0 }
     var collapsedTopRadius: CGFloat { hasNotch ? 0 : notch.height / 2 }
     var collapsedBottomRadius: CGFloat { hasNotch ? 10 : notch.height / 2 }
-    var expandedTopRadius: CGFloat { hasNotch ? 0 : 26 }
-    var expandedBottomRadius: CGFloat { 28 }
-    var expandedTotalWidth: CGFloat { Self.expandedBodyWidth + 2 * expandedFlare }
+    var expandedBottomRadius: CGFloat { 28 * panelScale }
+    var expandedTotalWidth: CGFloat { expandedBodyWidth + 2 * expandedFlare }
     /// Height of the black band at the top of the open panel that blends into the notch.
-    var bandHeight: CGFloat { notch.height }
-    /// Band + modules row + translator row + paddings (see ExpandedContent).
-    var expandedMinimumHeight: CGFloat { bandHeight + 8 + 112 + 10 + 28 + 14 }
+    var bandHeight: CGFloat { (notch.height * panelScale).rounded() }
 
     static let peekGrowth = CGSize(width: 14, height: 4)
 
@@ -54,7 +56,7 @@ struct ScreenSlot: Equatable {
     /// Frame while open (and animating). Not rounded: half-point origins are pixel-exact on Retina,
     /// and rounding would shift the island half a point off the hardware notch.
     var windowFrame: CGRect {
-        let size = IslandGeometry.windowSize
+        let size = geometry.windowSize
         return CGRect(x: anchorX - size.width / 2, y: screenTop - size.height,
                       width: size.width, height: size.height)
     }
@@ -91,12 +93,17 @@ struct ScreenSlot: Equatable {
         guard settings.islandEnabled else { return nil }
         let measured = frame.maxY - screen.visibleFrame.maxY
         let menuBar = measured > 12 ? measured : 24 // auto-hidden menu bar reports 0
-        let pill = CGSize(width: 124, height: min(max(menuBar - 6, 20), 26))
-        let maxOffset = max(frame.width / 2 - IslandGeometry.windowSize.width / 2, 0)
+        // Long and slim: the top edge sits where a pill centred in the menu bar would have it,
+        // and the bottom edge is pulled up a little.
+        let centred = min(max(menuBar - 6, 20), 26)
+        let topInset = max(((menuBar - centred) / 2).rounded(), 3)
+        let pill = CGSize(width: 248, height: centred - 2)
+        let geometry = IslandGeometry(hasNotch: false, notch: pill, topInset: topInset)
+        let maxOffset = max(frame.width / 2 - geometry.windowSize.width / 2, 0)
         let offset = min(max(settings.islandOffset, -maxOffset), maxOffset)
         return ScreenSlot(
             displayID: displayID,
-            geometry: IslandGeometry(hasNotch: false, notch: pill, topInset: max(((menuBar - pill.height) / 2).rounded(), 3)),
+            geometry: geometry,
             anchorX: frame.midX + offset,
             screenTop: frame.maxY)
     }

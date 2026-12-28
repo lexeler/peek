@@ -47,7 +47,13 @@ enum TranslatorHelper {
 
                 switch request.op {
                 case .check:
-                    reply(.init(id: request.id, ready: await languagesInstalled()))
+                    // Same wake-up problem as below: believe "not installed" only if it stays that way.
+                    var ready = await languagesInstalled()
+                    for delay in [500, 1000] where !ready {
+                        try? await Task.sleep(for: .milliseconds(delay))
+                        ready = await languagesInstalled()
+                    }
+                    reply(.init(id: request.id, ready: ready))
 
                 case .translate:
                     guard let text = request.text, let source = request.source, let target = request.target else {

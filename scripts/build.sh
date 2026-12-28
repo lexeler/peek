@@ -3,7 +3,7 @@
 #
 #   scripts/build.sh              build into .build-app/Peek.app
 #   scripts/build.sh --install    build, copy to /Applications, enable start-at-login (+ crash restart)
-#   scripts/build.sh --zip        also pack dist/Peek-<version>.zip to send to someone
+#   scripts/build.sh --zip        also pack dist/Peek.zip, the asset of a GitHub release
 #   scripts/build.sh --debug-hooks  include developer remote-control hooks (testing only)
 #
 # Signing: a local self-signed identity kept in a private keychain inside the project
@@ -83,6 +83,7 @@ strip -x "$APP/Contents/MacOS/Peek"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 [[ -f "$ROOT/Resources/AppIcon.icns" ]] && cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/"
 cp "$VENDOR/bin/mediaremote-adapter.pl" "$APP/Contents/Resources/"
+cp "$VENDOR/LICENSE" "$APP/Contents/Resources/mediaremote-adapter-LICENSE.txt"
 cp -R "$FW" "$APP/Contents/Frameworks/"
 
 # ── 4. Sign ─────────────────────────────────────────────────────────────────────
@@ -161,8 +162,7 @@ print -P "%F{green}✓%f Built $APP  ($(du -sh "$APP" | cut -f1))"
 
 # ── 5. Archive to share ─────────────────────────────────────────────────────────
 if (( ZIP )); then
-  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist")"
-  ARCHIVE="$ROOT/dist/Peek-$VERSION.zip"
+  ARCHIVE="$ROOT/dist/Peek.zip"   # the same name in every release: scripts/install.sh relies on it
   mkdir -p "$ROOT/dist"
   rm -f "$ARCHIVE"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"

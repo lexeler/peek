@@ -19,6 +19,7 @@ if arguments.contains("--translator") {
 signal(SIGPIPE, SIG_IGN)
 
 let app = NSApplication.shared
-let delegate = AppDelegate()
+// The Settings window is a process of its own: SwiftUI's memory goes away together with the window.
+let delegate: any NSApplicationDelegate = arguments.contains(SettingsProcess.flag) ? SettingsAppDelegate() : AppDelegate()
 app.delegate = delegate
 app.run()

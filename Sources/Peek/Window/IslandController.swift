@@ -1,84 +1,29 @@
 import AppKit
-import SwiftUI
+import QuartzCore
 
-/// Observable UI state of one island.
-@Observable
-final class NotchModel {
-    enum Phase { case collapsed, peeking, expanded }
-
-    var phase: Phase = .collapsed
-    var geometry: IslandGeometry
-    /// Liquid Glass is only in the view tree while open/animating — no backdrop work at rest.
-    var glassActive = false
-    /// Incremented to ask the translator field to take focus and select its text.
-    var focusToken = 0
-    /// Height used for pointer hit-testing while open. Not read by any view.
-    @ObservationIgnored private(set) var expandedHeight: CGFloat = 230
-    @ObservationIgnored private var shrinkTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingHeight: CGFloat?
-
-    init(geometry: IslandGeometry) {
-        self.geometry = geometry
-    }
-
-    /// Each open starts from the designed minimum (see `expandedScreenRect`) and grows from there.
-    func resetHeight() {
-        shrinkTask?.cancel()
-        shrinkTask = nil
-        pendingHeight = nil
-        expandedHeight = 0
-    }
-
-    /// Growth applies at once; shrinking waits for the resize spring, so the panel can't close
-    /// under a pointer that is still visibly inside it.
-    func reportHeight(_ height: CGFloat) {
-        if height >= expandedHeight {
-            shrinkTask?.cancel()
-            shrinkTask = nil
-            pendingHeight = nil
-            expandedHeight = height
-            return
-        }
-        pendingHeight = height // a running shrink picks up the latest value; no task per frame
-        guard shrinkTask == nil else { return }
-        shrinkTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(450))
-            guard let self, !Task.isCancelled else { return }
-            self.shrinkTask = nil
-            if let pending = self.pendingHeight { self.expandedHeight = pending }
-            self.pendingHeight = nil
-        }
-    }
-}
-
-/// Callbacks from the SwiftUI tree to the controller.
+/// What the panel can ask its controller for.
 struct IslandActions {
-    var hover: (Bool) -> Void
-    var open: () -> Void
     var close: () -> Void
     var openSettings: () -> Void
-    var quit: () -> Void
-}
-
-enum Motion {
-    static var reduce: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    static var open: Animation { reduce ? .smooth(duration: 0.2) : .spring(duration: 0.32, bounce: 0.08) }
-    static var close: Animation { reduce ? .smooth(duration: 0.15) : .spring(duration: 0.22, bounce: 0) }
-    static var peek: Animation { reduce ? .smooth(duration: 0.15) : .spring(duration: 0.26, bounce: 0.2) }
-    static var resize: Animation { reduce ? .smooth(duration: 0.2) : .spring(duration: 0.34, bounce: 0) }
+    var downloadLanguages: () -> Void
 }
 
 /// Owns one screen's panel: hover intent, open/close, keyboard focus hand-off.
 /// Pointer monitors exist only while the island is open, so the idle cost is zero.
 final class IslandController {
-    let model: NotchModel
     private(set) var slot: ScreenSlot
     private let panel: NotchPanel
+    private var view: IslandView! // installed by init, replaced when the screen changes
     private unowned let environment: AppEnvironment
     private let onWillOpen: (IslandController) -> Void
 
     private var openTask: Task<Void, Never>?
+    private var settleTask: Task<Void, Never>?
     private var monitors: [Any] = []
+    /// Height used for pointer hit-testing while open. Growth applies at once; shrinking waits for the
+    /// resize animation, so the panel can't close under a pointer that is still visibly inside it.
+    private var hitHeight: CGFloat = 0
+    private var shrinkTask: Task<Void, Never>?
     /// When pinned the island ignores the pointer leaving / outside clicks (used for screenshots).
     var pinned = false
 
@@ -89,57 +34,48 @@ final class IslandController {
         self.slot = slot
         self.environment = environment
         self.onWillOpen = onWillOpen
-        model = NotchModel(geometry: slot.geometry)
         panel = NotchPanel(frame: slot.collapsedWindowFrame)
-
-        let actions = IslandActions(
-            hover: { [weak self] inside in self?.hoverChanged(inside) },
-            open: { [weak self] in self?.open() },
-            close: { [weak self] in self?.close() },
-            openSettings: { [weak self] in
-                self?.close()
-                environment.showSettings()
-            },
-            quit: { NSApp.terminate(nil) })
-
-        let root = NotchRootView(model: model, actions: actions)
-            .environment(environment.settings)
-            .environment(environment.vpn)
-            .environment(environment.bluetooth)
-            .environment(environment.nowPlaying)
-            .environment(environment.translator)
-
-        let host = NSHostingView(rootView: root)
-        host.sizingOptions = []
-        host.safeAreaRegions = []
-        host.frame = CGRect(origin: .zero, size: slot.collapsedWindowFrame.size)
-        host.autoresizingMask = [.width, .height]
-        panel.contentView = host
-        panel.onCommandComma = actions.openSettings
+        installView()
+        panel.onCommandComma = { [weak self] in self?.openSettings() }
+        panel.onCancel = { [weak self] in self?.close() }
         panel.orderFrontRegardless()
+    }
+
+    /// The view is laid out for one geometry; another screen size simply gets a new one.
+    private func installView() {
+        let actions = IslandActions(
+            close: { [weak self] in self?.close() },
+            openSettings: { [weak self] in self?.openSettings() },
+            downloadLanguages: { [weak self] in self?.openSettings(downloadLanguages: true) })
+        let view = IslandView(geometry: slot.geometry, environment: environment, actions: actions)
+        self.view = view
+        view.onHover = { [weak self] inside in self?.hoverChanged(inside) }
+        view.onClick = { [weak self] in self?.open() }
+        view.makeMenu = { [weak self] in self?.makeMenu() }
+        view.onHeightChange = { [weak self] in self?.panelHeightChanged() }
+        panel.contentView = view
+        // Not during launch or a display change, and long before anyone can move the pointer here.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak view] in view?.prewarm() }
     }
 
     func update(_ newSlot: ScreenSlot) {
         guard newSlot != slot else { return }
+        close()
+        let sameLayout = newSlot.geometry == slot.geometry
         slot = newSlot
-        model.geometry = newSlot.geometry
-        panel.setFrame(currentFrame, display: true)
+        if !sameLayout { installView() }
+        settle()
     }
 
     /// Re-asserts the panel after sleep, Space or display changes.
     func ensureVisible() {
-        panel.setFrame(currentFrame, display: false)
+        if view.phase != .expanded, settleTask == nil { panel.setFrame(slot.collapsedWindowFrame, display: false) }
         panel.orderFrontRegardless()
-    }
-
-    /// Large only while open or animating; tiny at rest.
-    private var currentFrame: CGRect {
-        model.phase == .expanded || model.glassActive ? slot.windowFrame : slot.collapsedWindowFrame
     }
 
     func tearDown() {
         close()
-        removeMonitors()
+        settleTask?.cancel()
         panel.orderOut(nil)
         panel.close()
     }
@@ -147,26 +83,25 @@ final class IslandController {
     // MARK: - Hover / open / close
 
     private func hoverChanged(_ inside: Bool) {
-        switch model.phase {
+        switch view.phase {
         case .expanded:
             // Becoming key rebuilds tracking areas and can report a false exit — verify the real pointer.
             if !inside { evaluatePointer() }
         case .collapsed, .peeking:
-            if inside {
-                guard openTask == nil else { return }
-                withAnimation(Motion.peek) { model.phase = .peeking }
-                let delay = environment.settings.hoverDelay
+            openTask?.cancel()
+            openTask = nil
+            let delay = environment.settings.hoverDelay
+            if inside, delay <= 0 {
+                open()
+            } else if inside {
+                view.show(.peeking, Motion.peek)
                 openTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(delay))
                     guard !Task.isCancelled else { return }
                     self?.open()
                 }
             } else {
-                openTask?.cancel()
-                openTask = nil
-                if model.phase == .peeking {
-                    withAnimation(Motion.close) { model.phase = .collapsed }
-                }
+                view.show(.collapsed, Motion.close)
             }
         }
     }
@@ -174,37 +109,57 @@ final class IslandController {
     func open() {
         openTask?.cancel()
         openTask = nil
-        guard model.phase != .expanded else { return }
+        guard view.phase != .expanded else { return }
         onWillOpen(self)
-        environment.panelWillOpen()
-        // Grow the (transparent) window first; content is pinned top-centre, so nothing moves.
+        settleTask?.cancel()
+        settleTask = nil
+        shrinkTask?.cancel()
+        shrinkTask = nil
+        hitHeight = view.panel.height
+        // Grow the (transparent) window first; the island is pinned top-centre, so nothing moves.
         panel.setFrame(slot.windowFrame, display: false)
-        model.glassActive = true
-        withAnimation(Motion.open) { model.phase = .expanded }
+        view.show(.expanded, Motion.open)
+        // The animation is with the window server from here on; whatever follows can't make it stutter.
+        CATransaction.flush()
+        installMonitors()
+        DispatchQueue.main.async { [weak self] in self?.didOpen() }
+    }
+
+    private func didOpen() {
+        guard view.phase == .expanded else { return }
         panel.allowsKey = true
         panel.makeKeyAndOrderFront(nil)
-        model.focusToken &+= 1
-        installMonitors()
+        view.panel.focus()
+        environment.panelDidOpen()
     }
 
     func close() {
         openTask?.cancel()
         openTask = nil
-        guard model.phase != .collapsed else { return }
-        let wasExpanded = model.phase == .expanded
+        guard view.phase != .collapsed else { return }
+        let wasExpanded = view.phase == .expanded
         removeMonitors()
-        withAnimation(Motion.close) {
-            model.phase = .collapsed
-        } completion: { [weak self] in
-            guard let self, self.model.phase == .collapsed else { return }
-            self.model.glassActive = false
-            self.panel.setFrame(self.slot.collapsedWindowFrame, display: true)
+        view.show(.collapsed, Motion.close)
+        guard wasExpanded else { return }
+        settleTask?.cancel()
+        settleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            self?.settle()
         }
-        if wasExpanded {
-            model.resetHeight()
-            relinquishKeyFocus()
-            environment.panelDidClose()
-        }
+        CATransaction.flush()
+        relinquishKeyFocus()
+        environment.panelDidClose()
+    }
+
+    /// The closing animation is over: drop the glass and shrink the window to the island. A big
+    /// transparent window would still receive every mouse move over the tab bars beneath it.
+    private func settle() {
+        settleTask?.cancel()
+        settleTask = nil
+        guard view.phase == .collapsed else { return }
+        view.settle()
+        panel.setFrame(slot.collapsedWindowFrame, display: true)
     }
 
     /// Hands keyboard focus back to the app the user was working in.
@@ -216,29 +171,48 @@ final class IslandController {
         panel.orderFrontRegardless()
     }
 
-    // MARK: - Pointer tracking while open
-
-    private var expandedScreenRect: CGRect {
-        let geometry = model.geometry
-        let width = geometry.expandedTotalWidth
-        // Never smaller than the designed panel, so a mid-animation measurement can't close it under the cursor.
-        let height = geometry.topInset + max(model.expandedHeight, geometry.expandedMinimumHeight)
-        return CGRect(x: slot.anchorX - width / 2, y: slot.screenTop - height,
-                      width: width, height: height + 2)
+    private func openSettings(downloadLanguages: Bool = false) {
+        close()
+        environment.showSettings(downloadLanguages: downloadLanguages)
     }
 
-    private func pointerIsNear() -> Bool {
-        expandedScreenRect.insetBy(dx: -Self.exitMargin, dy: -Self.exitMargin).contains(NSEvent.mouseLocation)
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ActionItem.make("Настройки…") { [weak self] in self?.openSettings() })
+        menu.addItem(.separator())
+        menu.addItem(ActionItem.make("Выйти из Peek") { NSApp.terminate(nil) })
+        return menu
+    }
+
+    // MARK: - Pointer tracking while open
+
+    private func panelHeightChanged() {
+        shrinkTask?.cancel()
+        shrinkTask = nil
+        let height = view.panel.height
+        guard height < hitHeight else { hitHeight = height; return }
+        shrinkTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            self?.hitHeight = height
+        }
+    }
+
+    private var expandedScreenRect: CGRect {
+        let geometry = slot.geometry
+        let width = geometry.expandedTotalWidth
+        let height = geometry.topInset + hitHeight
+        return CGRect(x: slot.anchorX - width / 2, y: slot.screenTop - height, width: width, height: height + 2)
     }
 
     /// Closes the moment the pointer leaves the panel — no grace period.
     private func evaluatePointer() {
-        guard model.phase == .expanded, !pinned else { return }
-        if !pointerIsNear() { close() }
+        guard view.phase == .expanded, !pinned else { return }
+        if !expandedScreenRect.insetBy(dx: -Self.exitMargin, dy: -Self.exitMargin).contains(NSEvent.mouseLocation) { close() }
     }
 
     private func clickedOutside() {
-        guard model.phase == .expanded, !pinned else { return }
+        guard view.phase == .expanded, !pinned else { return }
         if !expandedScreenRect.contains(NSEvent.mouseLocation) { close() }
     }
 
@@ -247,20 +221,18 @@ final class IslandController {
         panel.acceptsMouseMovedEvents = true
         let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: moves, handler: { [weak self] _ in
-            self?.evaluatePointer()
-        }) { monitors.append(monitor) }
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: moves, handler: { [weak self] event in
-            self?.evaluatePointer()
-            return event
-        }) { monitors.append(monitor) }
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
-            self?.clickedOutside()
-        }) { monitors.append(monitor) }
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
-            self?.clickedOutside()
-            return event
-        }) { monitors.append(monitor) }
+        monitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: moves) { [weak self] _ in self?.evaluatePointer() },
+            NSEvent.addLocalMonitorForEvents(matching: moves) { [weak self] event in
+                self?.evaluatePointer()
+                return event
+            },
+            NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in self?.clickedOutside() },
+            NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+                self?.clickedOutside()
+                return event
+            },
+        ].compactMap { $0 }
     }
 
     private func removeMonitors() {
@@ -268,4 +240,21 @@ final class IslandController {
         monitors.removeAll()
         panel.acceptsMouseMovedEvents = false
     }
+}
+
+/// A menu item that runs a closure.
+private final class ActionItem: NSObject {
+    private let run: () -> Void
+
+    private init(run: @escaping () -> Void) { self.run = run }
+
+    static func make(_ title: String, run: @escaping () -> Void) -> NSMenuItem {
+        let target = ActionItem(run: run)
+        let item = NSMenuItem(title: title, action: #selector(fire), keyEquivalent: "")
+        item.target = target
+        item.representedObject = target // the item's target is weak
+        return item
+    }
+
+    @objc private func fire() { run() }
 }

@@ -2,43 +2,72 @@ import AppKit
 import SwiftUI
 @preconcurrency import Translation
 
-/// A regular window for preferences. Created on demand and released when closed.
-final class SettingsWindowController: NSObject, NSWindowDelegate {
-    private unowned let environment: AppEnvironment
+/// Runs the Settings window in its own process (see `SettingsProcess`).
+final class SettingsAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let settings = Settings()
+    private lazy var vpn = VPNService(settings: settings)
+    private lazy var bluetooth = BluetoothService(settings: settings)
+    private let translator = TranslatorService()
     private var window: NSWindow?
+    private var quitWhenDownloaded: Tracker?
 
-    init(environment: AppEnvironment) {
-        self.environment = environment
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = .hidden(quitTitle: "Закрыть настройки", quit: #selector(NSWindow.performClose(_:)))
     }
 
-    func show() {
-        if window == nil {
-            let view = SettingsView()
-                .environment(environment.settings)
-                .environment(environment.vpn)
-                .environment(environment.translator)
-            // Fixed-size window. Content-driven window sizing (preferredContentSize) re-enters
-            // layout on macOS 26 when the window's corner safe-area insets change and AppKit
-            // aborts with an "Update Constraints" loop exception — so the size never follows content.
-            let controller = NSHostingController(rootView: view)
-            controller.sizingOptions = []
-            let window = NSWindow(contentRect: CGRect(origin: .zero, size: SettingsView.size),
-                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.contentViewController = controller
-            window.setContentSize(SettingsView.size)
-            window.title = "Peek"
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            window.center()
-            self.window = window
-        }
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        show(downloadLanguages: SettingsProcess.shouldDownload)
+        SettingsProcess.onShowAgain { [weak self] in self?.show(downloadLanguages: $0) }
     }
 
+    func applicationWillTerminate(_ notification: Notification) { translator.shutdown() }
+
+    private func show(downloadLanguages: Bool) {
+        quitWhenDownloaded = nil
+        let window = self.window ?? makeWindow()
+        self.window = window
+        bluetooth.settingsShown() // not left to windowDidBecomeKey: activation may be refused
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        if downloadLanguages { translator.startDownload() }
+    }
+
+    private func makeWindow() -> NSWindow {
+        let view = SettingsView()
+            .environment(settings)
+            .environment(vpn)
+            .environment(bluetooth)
+            .environment(translator)
+        // Fixed-size window. Content-driven window sizing (preferredContentSize) re-enters
+        // layout on macOS 26 when the window's corner safe-area insets change and AppKit
+        // aborts with an "Update Constraints" loop exception — so the size never follows content.
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: SettingsView.size),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.contentViewController = controller
+        window.setContentSize(SettingsView.size)
+        window.title = "Peek"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        return window
+    }
+
+    /// Back from another app: a device may have been paired in System Settings meanwhile.
+    func windowDidBecomeKey(_ notification: Notification) {
+        bluetooth.settingsShown()
+    }
+
+    /// The process goes away with the window, unless it still has a language download to watch.
     func windowWillClose(_ notification: Notification) {
         window?.delegate = nil
         window = nil
+        quitWhenDownloaded = Tracker { [weak self] in
+            if self?.translator.isDownloading == false { NSApp.terminate(nil) }
+        }
     }
 }
 
@@ -47,6 +76,7 @@ struct SettingsView: View {
 
     @Environment(Settings.self) private var settings
     @Environment(VPNService.self) private var vpn
+    @Environment(BluetoothService.self) private var bluetooth
     @Environment(TranslatorService.self) private var translator
 
     @State private var launchAtLogin = LaunchAgent.isInstalled
@@ -132,10 +162,25 @@ struct SettingsView: View {
                 }
             }
 
+            Section {
+                bluetoothDevices
+                HStack {
+                    Button("Подключить новое…", action: bluetooth.openPairing)
+                    Spacer()
+                    if !settings.bluetoothChoices.isEmpty {
+                        Button("Вернуть автоматический выбор") { settings.bluetoothChoices = [:] }
+                    }
+                }
+            } header: {
+                Text("Bluetooth в панели")
+            } footer: {
+                Text("Сами появляются до пяти наушников, которыми ты пользовался последними. Включи здесь колонку или другое устройство, чтобы добавить его, или выключи лишнее.")
+            }
+
             Section("Переводчик") {
                 LabeledContent {
                     if translator.languagesReady {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.green)
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color(nsColor: Palette.green))
                     } else if translator.isDownloading {
                         ProgressView().controlSize(.small)
                     } else {
@@ -154,9 +199,9 @@ struct SettingsView: View {
                         if enabled { LaunchAgent.install() } else { LaunchAgent.uninstall(stopRunning: false) }
                     }
                 HStack {
-                    Text("Peek 1.0").foregroundStyle(.secondary)
+                    Text("Peek \(Self.version)").foregroundStyle(.secondary)
                     Spacer()
-                    Button("Выйти из Peek") { NSApp.terminate(nil) }
+                    Button("Выйти из Peek", action: SettingsProcess.quitPeek)
                 }
             }
         }
@@ -166,6 +211,37 @@ struct SettingsView: View {
             await translator.prepareDownload(using: session)
         }
         .task { await translator.checkLanguages() }
+    }
+
+    private static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+
+    @ViewBuilder private var bluetoothDevices: some View {
+        let shown = Set(bluetooth.devices.map(\.id))
+        switch bluetooth.access {
+        case .denied:
+            LabeledContent("Нет доступа к Bluetooth") {
+                Button("Разрешить", action: bluetooth.openSystemSettings)
+            }
+        case .poweredOff:
+            Text("Bluetooth выключен").foregroundStyle(.secondary)
+        case .unknown where bluetooth.paired.isEmpty:
+            Text("Жду разрешения на Bluetooth…").foregroundStyle(.secondary)
+        default:
+            if bluetooth.paired.isEmpty {
+                Text("Сопряжённых устройств нет").foregroundStyle(.secondary)
+            }
+            ForEach(bluetooth.paired) { device in
+                Toggle(isOn: Binding(get: { shown.contains(device.id) },
+                                     set: { bluetooth.setShown($0, device) })) {
+                    Label {
+                        Text(device.name)
+                        if device.isConnected { Text("Подключено") }
+                    } icon: {
+                        Image(systemName: device.symbol).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -202,17 +278,51 @@ private struct IndicatorTile: View {
 
     /// Same geometry and layering as the real notch.
     private var preview: some View {
-        let ear = style.usesEar
-        let indicator = CollapsedIndicator(geometry: geometry, style: style,
-                                           state: state == .unavailable ? .connected : state, peeking: false)
-        let size = geometry.collapsedSize(ear: ear, peeking: false)
-        return ZStack(alignment: .top) {
-            if style.drawsBelowIsland { indicator }
-            geometry.collapsedShape(peeking: false)
-                .fill(.black)
-                .frame(width: size.width, height: size.height)
-                .offset(x: geometry.collapsedOffset(ear: ear))
-            if !style.drawsBelowIsland { indicator }
+        IndicatorPreview(look: .init(geometry: geometry, style: style, state: state == .unavailable ? .connected : state))
+            .allowsHitTesting(false)
+    }
+}
+
+private struct IndicatorPreview: NSViewRepresentable {
+    let look: IndicatorView.Look
+
+    func makeNSView(context: Context) -> ClosedIsland { ClosedIsland() }
+    func updateNSView(_ view: ClosedIsland, context: Context) { view.look = look }
+
+    /// A still picture of the closed island: the black shape with its indicator.
+    final class ClosedIsland: LayerView {
+        private let indicator = IndicatorView(frame: .zero)
+        private let island = LayerView(frame: .zero)
+        private let shape = CAShapeLayer()
+        var look: IndicatorView.Look? { didSet { if look != oldValue { needsLayout = true } } }
+
+        init() {
+            super.init(frame: .zero)
+            shape.fillColor = Palette.black
+            island.layer?.addSublayer(shape)
         }
+
+        override func layout() {
+            super.layout()
+            guard let look else { return }
+            let (geometry, ear) = (look.geometry, look.style.usesEar)
+            [indicator, island].forEach { $0.frame = bounds }
+            addSubview(island)
+            addSubview(indicator, positioned: look.style.drawsBelowIsland ? .below : .above, relativeTo: island)
+            let size = geometry.collapsedSize(ear: ear, peeking: false)
+            let body = CGRect(x: bounds.midX - size.width / 2 + geometry.collapsedOffset(ear: ear), y: 0, width: size.width, height: size.height)
+            Motion.instantly { shape.path = geometry.collapsedShape(peeking: false).path(in: body) }
+            indicator.show(look, top: CGPoint(x: bounds.midX, y: 0))
+        }
+    }
+}
+
+private struct PressableStyle: ButtonStyle {
+    let scale: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .animation(.spring(duration: 0.22, bounce: 0.3), value: configuration.isPressed)
     }
 }

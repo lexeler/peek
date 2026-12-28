@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         NSApp.setActivationPolicy(.accessory)
-        NSApp.mainMenu = Self.makeHiddenMainMenu()
+        NSApp.mainMenu = .hidden(quitTitle: "Выйти из Peek", quit: #selector(NSApplication.terminate(_:)))
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -18,16 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = NotchController(environment: environment)
         notchController = controller
         controller.start()
-
-        environment.recycler.canRecycle = { [weak controller, weak environment] in
-            guard let controller, let environment else { return false }
-            let settingsOpen = NSApp.windows.contains { $0.isVisible && !($0 is NSPanel) }
-            return controller.isIdle
-                && !settingsOpen
-                && !environment.translator.isDownloading
-                && !environment.bluetooth.devices.contains(where: \.isBusy)
-        }
-        environment.recycler.willRecycle = { [weak environment] in environment?.shutdown() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -35,14 +25,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         environment?.shutdown()
     }
+}
 
+extension NSMenu {
     /// Accessory apps have no visible menu bar, but text editing shortcuts (⌘V, ⌘C, ⌘A, ⌘Z)
-    /// are resolved through the main menu. A hidden Edit menu makes them work in the panel.
-    private static func makeHiddenMainMenu() -> NSMenu {
+    /// are resolved through the main menu. A hidden Edit menu makes them work.
+    static func hidden(quitTitle: String, quit: Selector) -> NSMenu {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Выйти из Peek", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: quitTitle, action: quit, keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         appItem.submenu = appMenu
         main.addItem(appItem)
 

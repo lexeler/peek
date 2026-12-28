@@ -297,6 +297,7 @@ nonisolated final class AdapterStream: @unchecked Sendable {
                     snapshot.artwork = Self.thumbnail(data).map(ImageBox.init)
                 }
             }
+            merged["artworkData"] = nil // megabytes of base64 nobody needs any more
         }
         return snapshot
     }
@@ -306,12 +307,12 @@ nonisolated final class AdapterStream: @unchecked Sendable {
         return number
     }
 
-    /// Downscaled to what the UI draws (64 pt @2x) — keeps memory flat.
+    /// Downscaled to what the UI draws (88 pt @2x, ×1.2 on monitors) — keeps memory flat.
     private static func thumbnail(_ data: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 160,
+            kCGImageSourceThumbnailMaxPixelSize: 212,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]

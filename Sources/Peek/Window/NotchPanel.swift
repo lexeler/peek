@@ -9,6 +9,8 @@ final class NotchPanel: NSPanel {
     var allowsKey = false
 
     var onCommandComma: (() -> Void)?
+    /// Esc while the text field doesn't have the keyboard.
+    var onCancel: (() -> Void)?
 
     init(frame: CGRect) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
@@ -25,10 +27,16 @@ final class NotchPanel: NSPanel {
         hidesOnDeactivate = false
         animationBehavior = .none
         isExcludedFromWindowsMenu = true
+        // Everything in here is sRGB already. Following the display's own profile would make AppKit convert
+        // colours in-process (megabytes of tables); this way the window server does it on the GPU.
+        setDynamicDepthLimit(false)
+        depthLimit = .twentyfourBitRGB
+        colorSpace = .sRGB
     }
 
     override var canBecomeKey: Bool { allowsKey }
     override var canBecomeMain: Bool { false }
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
 
     /// Text-editing shortcuts without relying on menu routing.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

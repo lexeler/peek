@@ -1,4 +1,4 @@
-import SwiftUI
+import AppKit
 
 enum IndicatorStyle: String, CaseIterable, Identifiable {
     case rim, edge, led, line, glow, none
@@ -28,7 +28,7 @@ enum GlassStyle: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String { self == .regular ? "Стекло" : "Прозрачное" }
 
-    var glass: Glass { self == .regular ? .regular : .clear }
+    var glass: NSGlassEffectView.Style { self == .regular ? .regular : .clear }
 }
 
 /// How the open panel meets the camera notch.
@@ -54,7 +54,23 @@ extension Notification.Name {
 /// User preferences, persisted in the app's defaults domain. No other files are written.
 @Observable
 final class Settings {
+    /// What a fresh install starts with: the author's own setup, so nothing has to be configured.
+    /// Only what differs from Mac to Mac is left out (VPN profile and Bluetooth device identifiers).
+    enum Default {
+        static let indicator = IndicatorStyle.none
+        static let glass = GlassStyle.regular
+        static let transparency = 0.67
+        static let topStyle = TopStyle.band
+        static let hoverDelay = 0.0
+        static let islandEnabled = true
+        static let islandOffset = 0.0
+        /// VPN app to prefer while no profile is chosen in Settings and none is connected.
+        static let vpnProvider = "llc.itdev.incy"
+    }
+
     private enum Key {
+        static let all = [indicator, glass, hoverDelay, islandEnabled, islandOffset, vpnServiceID, topStyle, transparency,
+                          bluetoothChoices]
         static let indicator = "indicatorStyle"
         static let glass = "glassStyle"
         static let hoverDelay = "hoverDelay"
@@ -64,6 +80,7 @@ final class Settings {
         static let topStyle = "topStyle"
         static let transparency = "glassTransparency"
         static let indicatorVersion = "indicatorVersion"
+        static let bluetoothChoices = "bluetoothChoices"
     }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -110,19 +127,95 @@ final class Settings {
         didSet { defaults.set(transparency, forKey: Key.transparency) }
     }
 
+    /// Bluetooth devices switched on (`true`) or off (`false`) by hand, by address.
+    /// Everything else is automatic, see `BluetoothService.panelDevices`.
+    var bluetoothChoices: [String: Bool] {
+        didSet { defaults.set(bluetoothChoices, forKey: Key.bluetoothChoices) }
+    }
+
     init() {
         // v2 replaced the whole indicator set: start everyone on the new default once.
         if defaults.integer(forKey: Key.indicatorVersion) < 2 {
-            defaults.set(IndicatorStyle.rim.rawValue, forKey: Key.indicator)
+            defaults.removeObject(forKey: Key.indicator)
             defaults.set(2, forKey: Key.indicatorVersion)
         }
-        indicator = IndicatorStyle(rawValue: defaults.string(forKey: Key.indicator) ?? "") ?? .rim
-        glass = GlassStyle(rawValue: defaults.string(forKey: Key.glass) ?? "") ?? .regular
-        hoverDelay = defaults.object(forKey: Key.hoverDelay) as? Double ?? 0.15
-        islandEnabled = defaults.object(forKey: Key.islandEnabled) as? Bool ?? true
-        islandOffset = defaults.object(forKey: Key.islandOffset) as? Double ?? 0
-        vpnServiceID = defaults.string(forKey: Key.vpnServiceID)
-        topStyle = TopStyle(rawValue: defaults.string(forKey: Key.topStyle) ?? "") ?? .melt
-        transparency = defaults.object(forKey: Key.transparency) as? Double ?? 0.6
+        indicator = Self.stored(Key.indicator, Default.indicator)
+        glass = Self.stored(Key.glass, Default.glass)
+        hoverDelay = Self.stored(Key.hoverDelay, Default.hoverDelay)
+        islandEnabled = Self.stored(Key.islandEnabled, Default.islandEnabled)
+        islandOffset = Self.stored(Key.islandOffset, Default.islandOffset)
+        vpnServiceID = UserDefaults.standard.string(forKey: Key.vpnServiceID)
+        topStyle = Self.stored(Key.topStyle, Default.topStyle)
+        transparency = Self.stored(Key.transparency, Default.transparency)
+        bluetoothChoices = Self.stored(Key.bluetoothChoices, [:])
+    }
+
+    private static func stored<T>(_ key: String, _ fallback: T) -> T {
+        UserDefaults.standard.object(forKey: key) as? T ?? fallback
+    }
+
+    private static func stored<T: RawRepresentable<String>>(_ key: String, _ fallback: T) -> T {
+        T(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? fallback
+    }
+
+    // MARK: - Changes made in the Settings window (another process)
+
+    /// Applies changes as they are made there. Costs nothing between them.
+    func followSettingsWindow(_ changed: @escaping () -> Void) {
+        watch = DefaultsWatch(keys: Key.all) { [weak self] in
+            self?.reload()
+            changed()
+        }
+    }
+
+    @ObservationIgnored private var watch: DefaultsWatch?
+
+    /// Assigns only what differs: assigning also saves, and that must not echo back and forth.
+    private func reload() {
+        func update<T: Equatable>(_ property: ReferenceWritableKeyPath<Settings, T>, _ value: T) {
+            if self[keyPath: property] != value { self[keyPath: property] = value }
+        }
+        update(\.indicator, Self.stored(Key.indicator, Default.indicator))
+        update(\.glass, Self.stored(Key.glass, Default.glass))
+        update(\.hoverDelay, Self.stored(Key.hoverDelay, Default.hoverDelay))
+        update(\.islandEnabled, Self.stored(Key.islandEnabled, Default.islandEnabled))
+        update(\.islandOffset, Self.stored(Key.islandOffset, Default.islandOffset))
+        update(\.vpnServiceID, UserDefaults.standard.string(forKey: Key.vpnServiceID))
+        update(\.topStyle, Self.stored(Key.topStyle, Default.topStyle))
+        update(\.transparency, Self.stored(Key.transparency, Default.transparency))
+        update(\.bluetoothChoices, Self.stored(Key.bluetoothChoices, [:]))
+    }
+}
+
+/// Reports changes of keys in the app's defaults, including those made by another process.
+final class DefaultsWatch: NSObject {
+    private let keys: [String]
+    private let changed: () -> Void
+    private var isPending = false
+
+    init(keys: [String], changed: @escaping () -> Void) {
+        self.keys = keys
+        self.changed = changed
+        super.init()
+        keys.forEach { UserDefaults.standard.addObserver(self, forKeyPath: $0, context: nil) }
+    }
+
+    isolated deinit {
+        keys.forEach { UserDefaults.standard.removeObserver(self, forKeyPath: $0) }
+    }
+
+    nonisolated override func observeValue(forKeyPath keyPath: String?, of object: Any?,
+                                           change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
+        // Always later, never inside the assignment that caused it; a burst becomes one call.
+        DispatchQueue.main.async { [weak self] in self?.report() }
+    }
+
+    private func report() {
+        guard !isPending else { return }
+        isPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.isPending = false
+            self?.changed()
+        }
     }
 }

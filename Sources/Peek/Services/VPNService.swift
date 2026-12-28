@@ -38,7 +38,9 @@ final class VPNService {
     func reload() {
         services = Self.loadServices()
         let preferred = settings.vpnServiceID.flatMap { id in services.first { $0.id == id } }
-        let target = preferred ?? services.first(where: Self.isConnected) ?? services.first
+        let target = preferred ?? services.first(where: Self.isConnected)
+            ?? services.first { $0.providerBundleID?.hasPrefix(Settings.Default.vpnProvider) == true }
+            ?? services.first
         if target?.id != current?.id || connection == nil {
             attach(to: target)
         } else {
@@ -115,7 +117,7 @@ final class VPNService {
         refreshStatus()
     }
 
-    /// Default pick while nothing is chosen in Settings: the profile that is on right now.
+    /// First pick while nothing is chosen in Settings: the profile that is on right now.
     private static func isConnected(_ service: ServiceInfo) -> Bool {
         guard let probe = SCNetworkConnectionCreateWithServiceID(nil, service.id as CFString, nil, nil)
         else { return false }

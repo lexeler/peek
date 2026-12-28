@@ -75,11 +75,6 @@ final class NotchController {
         }
     }
 
-    /// Every island closed and settled (no glass on screen).
-    var isIdle: Bool {
-        islands.values.allSatisfy { $0.model.phase == .collapsed && !$0.model.glassActive }
-    }
-
     #if PEEK_DEBUG
     var debugIslands: [IslandController] { Array(islands.values) }
     func debugShowSettings() { environment.showSettings() }
@@ -107,20 +102,10 @@ enum DebugHooks {
                 case "close":
                     controller.debugIslands.forEach { $0.pinned = false; $0.close() }
                 case "settings": controller.debugShowSettings()
-                case "settings-close":
-                    NSApp.windows.filter { !($0 is NSPanel) && $0.isVisible }.forEach { $0.close() }
                 case "copy": controller.debugTranslator.copyOutput()
                 case let text? where text.hasPrefix("indicator:"):
                     if let style = IndicatorStyle(rawValue: String(text.dropFirst(10))) {
                         controller.debugSettings.indicator = style
-                    }
-                case let text? where text.hasPrefix("rim:"):
-                    let v = text.dropFirst(4).split(separator: ",").compactMap { Double($0) }
-                    if v.count == 4 {
-                        CollapsedIndicator.rim = .init(width: v[0], blur: v[1], on: v[2], off: v[3])
-                        let current = controller.debugSettings.indicator
-                        controller.debugSettings.indicator = .none
-                        controller.debugSettings.indicator = current
                     }
                 case "vpn-off": controller.debugVPN.debugShow(.disconnected)
                 case "vpn-on": controller.debugVPN.debugShow(.connected)

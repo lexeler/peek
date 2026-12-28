@@ -28,11 +28,13 @@ final class TranslatorService {
     private(set) var phase: Phase = .idle
     /// Last known state of the RU/EN language assets (persisted; refreshed on failures and in Settings).
     private(set) var languagesReady: Bool {
-        didSet { UserDefaults.standard.set(languagesReady, forKey: Self.readyKey) }
+        didSet { if languagesReady != oldValue { UserDefaults.standard.set(languagesReady, forKey: Self.readyKey) } }
     }
     private(set) var copiedAt: Date?
     /// True from the Download button until the system reports both languages installed.
-    private(set) var isDownloading = false
+    private(set) var isDownloading = false {
+        didSet { if isDownloading != oldValue { UserDefaults.standard.set(isDownloading, forKey: Self.downloadingKey) } }
+    }
     /// Drives SwiftUI's `.translationTask` in the Settings window (the only UI-capable session).
     private(set) var downloadRequest: TranslationSession.Configuration?
 
@@ -41,8 +43,14 @@ final class TranslatorService {
     /// The helper process lingers this long after the panel closes, then exits.
     static let helperIdle: Duration = .seconds(90)
     private static let readyKey = "translatorLanguagesReady"
+    private static let downloadingKey = "translatorDownloading"
+    @ObservationIgnored private var watch: DefaultsWatch?
 
     @ObservationIgnored private var manualDirection: Direction?
+    /// `output` belongs to an older phrase: a translation of the current one is still on its way.
+    @ObservationIgnored private var outputIsStale = false
+    /// Copy was requested while `outputIsStale`: do it as soon as the translation arrives.
+    @ObservationIgnored private var copyWhenDone = false
     @ObservationIgnored private var job: Task<Void, Never>?
     @ObservationIgnored private var resetTask: Task<Void, Never>?
     @ObservationIgnored private var helperStopTask: Task<Void, Never>?
@@ -65,6 +73,7 @@ final class TranslatorService {
         resetTask = nil
         helperStopTask?.cancel()
         helperStopTask = nil
+        if watch != nil, isDownloading { readProgress() }
     }
 
     func deactivate() {
@@ -90,11 +99,15 @@ final class TranslatorService {
         retranslate(immediately: true)
     }
 
-    func clear() {
-        input = ""
-    }
-
+    /// Copies the translation of what is in the field now, waiting for it if necessary —
+    /// never the previous phrase's.
     func copyOutput() {
+        guard !input.isEmpty else { return }
+        if outputIsStale {
+            if phase == .failed { retranslate(immediately: true) }
+            copyWhenDone = true
+            return
+        }
         guard !output.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(output, forType: .string)
@@ -102,6 +115,22 @@ final class TranslatorService {
     }
 
     // MARK: - Language assets
+
+    /// Languages are downloaded in the Settings window, which is another process: follow its progress.
+    func followSettingsWindow() {
+        watch = DefaultsWatch(keys: [Self.readyKey, Self.downloadingKey]) { [weak self] in self?.readProgress() }
+    }
+
+    private func readProgress() {
+        let defaults = UserDefaults.standard
+        let ready = defaults.object(forKey: Self.readyKey) as? Bool ?? true
+        // A window that died half-way can't be downloading any more.
+        let downloading = defaults.bool(forKey: Self.downloadingKey) && SettingsProcess.running != nil
+        if downloading != isDownloading { isDownloading = downloading }
+        guard ready != languagesReady else { return }
+        languagesReady = ready
+        if ready, phase == .needsLanguages { retranslate(immediately: true) }
+    }
 
     /// Starts the one-time download of the RU/EN language assets.
     /// The download itself runs in a system daemon; Peek only watches its status while it is in flight.
@@ -112,7 +141,7 @@ final class TranslatorService {
                                                            target: Locale.Language(identifier: "en"))
         downloadWatch?.cancel()
         downloadWatch = Task { [weak self] in
-            for _ in 0..<600 { // give up after ~20 minutes
+            for _ in 0..<330 { // give up after ~20 minutes (2 s + up to 1.6 s for the check)
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, !Task.isCancelled else { return }
                 await self.checkLanguages()
@@ -170,7 +199,9 @@ final class TranslatorService {
 
     private func retranslate(immediately: Bool) {
         job?.cancel()
+        copyWhenDone = false
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        outputIsStale = !text.isEmpty
         guard !text.isEmpty else {
             output = ""
             phase = .idle
@@ -193,6 +224,8 @@ final class TranslatorService {
         if let translated = response?.text {
             output = translated
             phase = .done
+            outputIsStale = false
+            if copyWhenDone { copyWhenDone = false; copyOutput() }
             if !languagesReady { languagesReady = true }
         } else if response?.error == "notInstalled" {
             languagesReady = false

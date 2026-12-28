@@ -1,25 +1,17 @@
-import SwiftUI
+import CoreGraphics
 
 /// The island outline.
 ///
 /// Attached mode (`flare > 0`, notch screens): the top edge is flush with the screen and flares
 /// outward with concave curves like the hardware notch; the bottom corners are rounded.
 /// Floating mode (`flare == 0`, virtual island): a rounded rectangle / capsule.
-struct IslandShape: Shape {
+struct IslandShape {
     var flare: CGFloat
     var topRadius: CGFloat
     var bottomRadius: CGFloat
 
-    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
-        get { AnimatablePair(flare, AnimatablePair(topRadius, bottomRadius)) }
-        set {
-            flare = newValue.first
-            topRadius = newValue.second.first
-            bottomRadius = newValue.second.second
-        }
-    }
-
-    func path(in rect: CGRect) -> Path {
+    /// Top-left origin (flipped) coordinates.
+    func path(in rect: CGRect) -> CGPath {
         let f = max(0, min(flare, rect.width / 4, rect.height / 2))
         let left = rect.minX + f
         let right = rect.maxX - f
@@ -29,7 +21,7 @@ struct IslandShape: Shape {
         let top = rect.minY
         let bottom = rect.maxY
 
-        var path = Path()
+        let path = CGMutablePath()
         if f > 0 {
             path.move(to: CGPoint(x: rect.minX, y: top))
             path.addArc(tangent1End: CGPoint(x: left, y: top), tangent2End: CGPoint(x: left, y: top + f), radius: f)
@@ -49,6 +41,17 @@ struct IslandShape: Shape {
             path.addLine(to: CGPoint(x: left + tr, y: top))
             path.addArc(tangent1End: CGPoint(x: left, y: top), tangent2End: CGPoint(x: left, y: top + tr), radius: tr)
         }
+        path.closeSubpath()
+        return path
+    }
+
+    /// The concave corner to the left of an attached island's body, `flare` points square.
+    static func flarePath(size f: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: .zero)
+        path.addLine(to: CGPoint(x: f, y: 0))
+        path.addLine(to: CGPoint(x: f, y: f))
+        path.addArc(tangent1End: CGPoint(x: f, y: 0), tangent2End: .zero, radius: f)
         path.closeSubpath()
         return path
     }
