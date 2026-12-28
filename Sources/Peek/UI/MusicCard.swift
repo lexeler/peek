@@ -46,8 +46,9 @@ final class MusicCard: CardView {
 
     private func update() {
         let track = player.track
-        title.set(track?.title ?? "Тишина", fading: isLive)
-        artist.set(track?.artist ?? (player.isAvailable ? "Сейчас ничего не играет" : "Плеер недоступен"), fading: isLive)
+        // Nothing playing: no words about it, just the button that opens the player.
+        title.set(track?.title ?? "", fading: isLive)
+        artist.set(track?.artist ?? (player.isAvailable ? "" : "Плеер недоступен"), fading: isLive)
         art.show(player.artwork, fading: isLive)
         play.symbol.set(track?.playing == true ? "pause.fill" : "play.fill", fading: isLive)
         let idle = track == nil
@@ -80,7 +81,7 @@ final class MusicCard: CardView {
         }
         launch.shrink(toFit: width)
         let height = launch.fittingHeight
-        launch.frame = CGRect(x: x, y: bottom - height, width: min(launch.fittingWidth, width), height: height)
+        launch.frame = CGRect(x: x, y: ((bounds.height - height) / 2).rounded(), width: min(launch.fittingWidth, width), height: height)
     }
 
     // MARK: - Progress
